@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## [Unreleased]
+## [kcp-tokio 0.7.2] / [kcp-core 0.3.1] — 2026-12-01
 
 ### Fixed
 

@@ -290,6 +290,7 @@ Median of 15 runs, loopback, fast mode with 1024-segment windows:
 
 ## Version History
 
+- **v0.7.2**: survives ICMP receive errors (Windows), no overflow panics at sequence/clock wrap, keep-alive detects a vanished peer while writing, input batching, and opt-in `batch-io` (GSO / `recvmmsg` + GRO, ~7x bulk throughput on Linux)
 - **v0.7.1**: `KcpListener` routes sessions by `(addr, conv)`, so reconnecting from the same source port works immediately (#7)
 - **v0.7.0**: Close-semantics and liveness fixes (graceful shutdown drain, dead-peer detection, fragment-deadlock fail-fast, IPv6 clients, config validation on main APIs); send-path performance (datagram batching, poll_write fast path, O(n) stream-mode merge); removed decorative buffer_pool/metrics modules
 - **v0.4.0**: Extract kcp-core as standalone protocol crate, restructure source layout (src/ → kcp/, flatten async_kcp/)
