@@ -221,17 +221,17 @@ impl<T: Transport> KcpListener<T> {
 
         self.listen_task = Some(tokio::spawn(async move {
             info!("Listener background task started, waiting for packets...");
-            let mut buf = vec![0u8; 65536];
+            let mut scratch = Vec::new();
+            let mut batch = Vec::new();
             let mut cleanup_interval = tokio::time::interval(cleanup_dur);
 
             loop {
                 tokio::select! {
                     // Receive incoming packets
-                    recv_result = transport.recv_from(&mut buf) => {
+                    recv_result = transport.recv_batch(&mut scratch, &mut batch) => {
                         match recv_result {
-                            Ok((size, peer_addr)) => {
-                                let data = Bytes::copy_from_slice(&buf[..size]);
-                                trace!("Received {} bytes from {}", size, peer_addr);
+                            Ok(()) => for (data, peer_addr) in batch.drain(..) {
+                                trace!("Received {} bytes from {}", data.len(), peer_addr);
 
                                 // Route to an active session (lock-free lookup)
                                 if let Some(conv) = wire_conv(&data) {

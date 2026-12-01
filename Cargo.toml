@@ -18,6 +18,9 @@ homepage = "https://github.com/leihuxi/rust-kcp"
 [features]
 default = ["tokio"]
 tokio = ["dep:tokio"]
+# Send/receive bursts with fewer system calls (UDP GSO, recvmmsg + GRO on
+# Linux) via quinn-udp. Requires Rust 1.88+.
+batch-io = ["tokio", "dep:quinn-udp"]
 
 [dependencies]
 # Core protocol engine
@@ -35,6 +38,9 @@ tracing = "0.1"
 
 # Lock-free data structures
 dashmap = "6.1"
+
+# Optional batched UDP I/O (feature `batch-io`)
+quinn-udp = { version = "0.6", optional = true, default-features = false }
 
 [dev-dependencies]
 tokio-test = "0.4"

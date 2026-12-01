@@ -330,16 +330,16 @@ async fn flush_output<T: Transport>(
     peer: &T::Addr,
     simulate_loss: Option<f32>,
 ) {
-    for buf in engine.drain_output() {
-        if let Some(p) = simulate_loss {
-            if random_unit_f32() < p {
-                trace!("simulate_packet_loss: dropping outbound datagram");
-                continue;
-            }
-        }
-        if let Err(e) = transport.send_to(&buf, peer).await {
-            trace!(error = %e, "Transport send_to failed");
-        }
+    let mut out = engine.drain_output();
+    if let Some(p) = simulate_loss {
+        out.retain(|_| random_unit_f32() >= p);
+    }
+    if out.is_empty() {
+        return;
+    }
+    // One call for the whole burst so batching transports can cut syscalls.
+    if let Err(e) = transport.send_many(&out, peer).await {
+        trace!(error = %e, "Transport send_many failed");
     }
 }
 
