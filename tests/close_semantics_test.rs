@@ -145,3 +145,31 @@ async fn test_invalid_config_rejected_by_main_apis() {
             .is_err()
     );
 }
+
+/// A peer that vanishes while the local side keeps writing must still be
+/// detected by keep-alive. Outbound writes are not proof the peer is alive,
+/// so they must not reset the idle clock used for dead-peer detection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dead_peer_detected_while_writing() {
+    // A bound socket that never answers: datagrams are accepted and dropped.
+    let black_hole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = black_hole.local_addr().unwrap();
+
+    let config = KcpConfig::new().keep_alive(Some(Duration::from_millis(100)));
+    let client = KcpStream::connect(addr, config).await.unwrap();
+
+    // Keep writing slowly enough that the send queue never reaches its
+    // high-water mark (which would stop engine.send() and mask the bug).
+    // The stream must fail within a few keep-alive windows.
+    let result = timeout(Duration::from_secs(2), async {
+        loop {
+            if client.send(b"ping").await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "dead peer not detected while writing");
+    drop(black_hole);
+}

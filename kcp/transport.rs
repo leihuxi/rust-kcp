@@ -43,6 +43,24 @@ pub trait Transport: Send + Sync + 'static {
     fn local_addr(&self) -> io::Result<Self::Addr>;
 }
 
+/// True for `recv_from` errors that describe an earlier datagram rather than
+/// the socket itself, so the receive loop should skip them and keep going.
+///
+/// On Windows, an ICMP "port unreachable" reply to something we sent makes
+/// the next `recv_from` fail with `ConnectionReset` (WSAECONNRESET). On a
+/// server socket that one vanished client would otherwise stop the receive
+/// loop for every session. Linux reports `ConnectionRefused` the same way on
+/// connected sockets.
+pub(crate) fn is_transient_recv_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
+}
+
 // ---------------------------------------------------------------------------
 // UdpTransport — default implementation backed by tokio::net::UdpSocket
 // ---------------------------------------------------------------------------

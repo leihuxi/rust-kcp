@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- **Receive loops survive ICMP errors**: on Windows, an ICMP "port
+  unreachable" reply makes the next `recv_from` fail with `ConnectionReset`.
+  The listener used to stop receiving for *every* session on that error, and
+  the client recv task stopped too. Both now skip `ConnectionReset`,
+  `ConnectionRefused`, `Interrupted` and `WouldBlock` and keep receiving.
+- **No overflow panics at sequence / clock wrap** (kcp-core): sequence-number
+  and timestamp arithmetic now uses wrapping operations, so debug builds no
+  longer panic when `sn` crosses `u32::MAX` or the u32 millisecond clock wraps
+  (~49.7 days of uptime). Per-segment RTO backoff saturates instead of
+  overflowing with a large `max_retries`. `update()` and `idle_ms()` handle the
+  clock wrap too.
+- **Dead-peer detection while writing**: keep-alive used `idle_ms()`, which
+  local writes reset, so a peer that vanished while the application kept
+  writing was never detected by keep-alive. The actor now uses the new
+  `KcpEngine::recv_idle_ms()`, which only counts segments received for this
+  conversation.
+
+### Added (kcp-core)
+
+- `KcpEngine::recv_idle_ms()`: milliseconds since the peer last sent a segment
+  for this conversation.
+
 ## [kcp-tokio 0.7.1] — 2026-11-27
 
 ### Fixed

@@ -4,7 +4,7 @@ use crate::stream::KcpStream;
 use crate::common::*;
 use crate::config::KcpConfig;
 use crate::error::{ConnectionError, KcpError, Result};
-use crate::transport::{Addr, Transport, UdpTransport};
+use crate::transport::{is_transient_recv_error, Addr, Transport, UdpTransport};
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -260,6 +260,9 @@ impl<T: Transport> KcpListener<T> {
                                         "Failed to handle incoming packet"
                                     );
                                 }
+                            }
+                            Err(e) if is_transient_recv_error(&e) => {
+                                debug!(error = %e, "Ignoring transient receive error");
                             }
                             Err(e) => {
                                 error!(error = %e, "UDP receive failed");

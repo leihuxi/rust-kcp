@@ -5,7 +5,7 @@ use crate::engine::KcpEngine;
 use crate::common::*;
 use crate::config::KcpConfig;
 use crate::error::{ConnectionError, KcpError, Result};
-use crate::transport::{Transport, UdpTransport};
+use crate::transport::{is_transient_recv_error, Transport, UdpTransport};
 
 use bytes::{Buf, Bytes, BytesMut};
 use std::future::Future;
@@ -389,6 +389,9 @@ impl<T: Transport> KcpStream<T> {
                             trace!("Input channel closed, stopping recv task");
                             return;
                         }
+                    }
+                    Err(e) if is_transient_recv_error(&e) => {
+                        trace!(error = %e, "Ignoring transient receive error");
                     }
                     Err(e) => {
                         trace!(error = %e, "Transport receive failed, stopping recv task");

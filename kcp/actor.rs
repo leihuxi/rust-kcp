@@ -106,8 +106,8 @@ pub(crate) async fn run_engine_actor<T: Transport>(
     // still fires and a connection never sleeps unboundedly. `update_interval_ms`
     // remains the floor so we never busy-spin on a 0 deadline.
     let idle_cap_ms = keep_alive_ms.unwrap_or(1000).max(update_interval_ms.max(1));
-    // Throttles keep-alive probes to one per keep-alive window (idle_ms() does
-    // not reset on a probe, so gating on it alone would re-probe every tick).
+    // Throttles keep-alive probes to one per keep-alive window (recv_idle_ms()
+    // does not reset on a probe, so gating on it alone would re-probe every tick).
     let mut last_probe = tokio::time::Instant::now();
     // Set once every write handle has dropped, to disable the send branch (which
     // would otherwise busy-loop on `recv()` returning `None`).
@@ -148,22 +148,23 @@ pub(crate) async fn run_engine_actor<T: Transport>(
 
                 // Keep-alive: probe at most once per keep-alive window.
                 if let Some(ka) = keep_alive_ms {
-                    // Dead-peer detection: `idle_ms` resets on any received
-                    // packet, and a live peer answers WASK probes with WINS,
-                    // so three silent keep-alive windows mean the peer is
-                    // gone. Without this, a silently-vanished peer leaves the
-                    // actor (and its server-side stream) alive forever —
-                    // probes aren't retransmitted and never count toward
-                    // `dead_link`.
-                    if engine.idle_ms() as u64 >= ka.saturating_mul(3) {
+                    // Dead-peer detection: `recv_idle_ms` resets only on a
+                    // received segment (not on our own writes), and a live
+                    // peer answers WASK probes with WINS, so three silent
+                    // keep-alive windows mean the peer is gone. Without this,
+                    // a silently-vanished peer leaves the actor (and its
+                    // server-side stream) alive forever — probes aren't
+                    // retransmitted and never count toward `dead_link`.
+                    let silent_ms = engine.recv_idle_ms() as u64;
+                    if silent_ms >= ka.saturating_mul(3) {
                         warn!(
-                            idle_ms = engine.idle_ms(),
+                            silent_ms,
                             keep_alive_ms = ka,
                             "Peer silent for 3 keep-alive windows, closing connection"
                         );
                         break;
                     }
-                    if engine.idle_ms() as u64 >= ka
+                    if silent_ms >= ka
                         && last_probe.elapsed() >= std::time::Duration::from_millis(ka)
                     {
                         last_probe = tokio::time::Instant::now();
