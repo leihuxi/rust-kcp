@@ -2,6 +2,56 @@
 
 All notable changes to this project are documented here.
 
+## [kcp-tokio 0.7.2] / [kcp-core 0.3.1] — 2026-12-01
+
+### Fixed
+
+- **Receive loops survive ICMP errors**: on Windows, an ICMP "port
+  unreachable" reply makes the next `recv_from` fail with `ConnectionReset`.
+  The listener used to stop receiving for *every* session on that error, and
+  the client recv task stopped too. Both now skip `ConnectionReset`,
+  `ConnectionRefused`, `Interrupted` and `WouldBlock` and keep receiving.
+- **No overflow panics at sequence / clock wrap** (kcp-core): sequence-number
+  and timestamp arithmetic now uses wrapping operations, so debug builds no
+  longer panic when `sn` crosses `u32::MAX` or the u32 millisecond clock wraps
+  (~49.7 days of uptime). Per-segment RTO backoff saturates instead of
+  overflowing with a large `max_retries`. `update()` and `idle_ms()` handle the
+  clock wrap too.
+- **Dead-peer detection while writing**: keep-alive used `idle_ms()`, which
+  local writes reset, so a peer that vanished while the application kept
+  writing was never detected by keep-alive. The actor now uses the new
+  `KcpEngine::recv_idle_ms()`, which only counts segments received for this
+  conversation.
+
+### Performance
+
+- **Input batching**: the actor absorbs up to 64 already-queued packets per
+  wakeup before flushing once, so ACKs share MTU-packed datagrams instead of
+  costing one `sendto` per received packet. Loopback bulk throughput on macOS
+  went from ~180 to ~265 MB/s and the 64-byte message rate from ~790k to
+  ~1000k msg/s; echo latency is unchanged.
+- **`batch-io` feature** (opt-in): `UdpTransport` sends and receives bursts
+  through [quinn-udp](https://docs.rs/quinn-udp): UDP GSO on send and
+  `recvmmsg` + GRO on receive on Linux.
+  Measured with `bulk_bench` (Linux aarch64 in Docker on Apple Silicon,
+  loopback, median of 15 runs): bulk throughput ~190 -> ~1330 MB/s; the
+  64-byte message rate is unchanged (~1.25M msg/s). On macOS, which has no
+  GSO, bulk still rose from ~265 to ~365 MB/s via the receive path. Off by
+  default; requires Rust 1.88+ when enabled.
+
+### Added
+
+- `Transport::send_many` and `Transport::recv_batch`, with default
+  implementations on top of `send_to` / `recv_from`, so custom transports keep
+  working unchanged and can override them to batch system calls.
+- `examples/bulk_bench.rs`: end-to-end loopback benchmark through the async
+  layer (`cargo run --release --example bulk_bench`).
+
+### Added (kcp-core)
+
+- `KcpEngine::recv_idle_ms()`: milliseconds since the peer last sent a segment
+  for this conversation.
+
 ## [kcp-tokio 0.7.1] — 2026-11-27
 
 ### Fixed

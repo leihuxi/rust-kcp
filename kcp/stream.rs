@@ -5,7 +5,7 @@ use crate::engine::KcpEngine;
 use crate::common::*;
 use crate::config::KcpConfig;
 use crate::error::{ConnectionError, KcpError, Result};
-use crate::transport::{Transport, UdpTransport};
+use crate::transport::{is_transient_recv_error, Transport, UdpTransport};
 
 use bytes::{Buf, Bytes, BytesMut};
 use std::future::Future;
@@ -362,10 +362,11 @@ impl<T: Transport> KcpStream<T> {
         peer_addr: T::Addr,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
+            let mut scratch = Vec::new();
+            let mut batch = Vec::new();
             loop {
                 let recv = tokio::select! {
-                    r = transport.recv_from(&mut buf) => r,
+                    r = transport.recv_batch(&mut scratch, &mut batch) => r,
                     // Actor exited (graceful close finished). Without this the
                     // task — and the socket it holds — would park in recv_from
                     // forever on a quiet link, since Drop no longer aborts it.
@@ -375,20 +376,24 @@ impl<T: Transport> KcpStream<T> {
                     }
                 };
                 match recv {
-                    Ok((size, src_addr)) => {
-                        if src_addr != peer_addr {
-                            trace!(
-                                src = %src_addr,
-                                expected = %peer_addr,
-                                "Ignoring packet from unexpected source"
-                            );
-                            continue;
+                    Ok(()) => {
+                        for (data, src_addr) in batch.drain(..) {
+                            if src_addr != peer_addr {
+                                trace!(
+                                    src = %src_addr,
+                                    expected = %peer_addr,
+                                    "Ignoring packet from unexpected source"
+                                );
+                                continue;
+                            }
+                            if input_tx.send(data).await.is_err() {
+                                trace!("Input channel closed, stopping recv task");
+                                return;
+                            }
                         }
-                        let data = Bytes::copy_from_slice(&buf[..size]);
-                        if input_tx.send(data).await.is_err() {
-                            trace!("Input channel closed, stopping recv task");
-                            return;
-                        }
+                    }
+                    Err(e) if is_transient_recv_error(&e) => {
+                        trace!(error = %e, "Ignoring transient receive error");
                     }
                     Err(e) => {
                         trace!(error = %e, "Transport receive failed, stopping recv task");

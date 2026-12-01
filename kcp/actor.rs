@@ -83,6 +83,10 @@ impl EngineHandle {
     }
 }
 
+/// Max extra packets absorbed per input wakeup before flushing. Bounds how
+/// long ACKs and timers can be delayed under a sustained flood.
+const INPUT_BATCH: usize = 64;
+
 /// Run the engine actor loop.
 ///
 /// - `input_rx`: raw UDP packets from recv_task (client) or listener (server).
@@ -106,8 +110,8 @@ pub(crate) async fn run_engine_actor<T: Transport>(
     // still fires and a connection never sleeps unboundedly. `update_interval_ms`
     // remains the floor so we never busy-spin on a 0 deadline.
     let idle_cap_ms = keep_alive_ms.unwrap_or(1000).max(update_interval_ms.max(1));
-    // Throttles keep-alive probes to one per keep-alive window (idle_ms() does
-    // not reset on a probe, so gating on it alone would re-probe every tick).
+    // Throttles keep-alive probes to one per keep-alive window (recv_idle_ms()
+    // does not reset on a probe, so gating on it alone would re-probe every tick).
     let mut last_probe = tokio::time::Instant::now();
     // Set once every write handle has dropped, to disable the send branch (which
     // would otherwise busy-loop on `recv()` returning `None`).
@@ -148,22 +152,23 @@ pub(crate) async fn run_engine_actor<T: Transport>(
 
                 // Keep-alive: probe at most once per keep-alive window.
                 if let Some(ka) = keep_alive_ms {
-                    // Dead-peer detection: `idle_ms` resets on any received
-                    // packet, and a live peer answers WASK probes with WINS,
-                    // so three silent keep-alive windows mean the peer is
-                    // gone. Without this, a silently-vanished peer leaves the
-                    // actor (and its server-side stream) alive forever —
-                    // probes aren't retransmitted and never count toward
-                    // `dead_link`.
-                    if engine.idle_ms() as u64 >= ka.saturating_mul(3) {
+                    // Dead-peer detection: `recv_idle_ms` resets only on a
+                    // received segment (not on our own writes), and a live
+                    // peer answers WASK probes with WINS, so three silent
+                    // keep-alive windows mean the peer is gone. Without this,
+                    // a silently-vanished peer leaves the actor (and its
+                    // server-side stream) alive forever — probes aren't
+                    // retransmitted and never count toward `dead_link`.
+                    let silent_ms = engine.recv_idle_ms() as u64;
+                    if silent_ms >= ka.saturating_mul(3) {
                         warn!(
-                            idle_ms = engine.idle_ms(),
+                            silent_ms,
                             keep_alive_ms = ka,
                             "Peer silent for 3 keep-alive windows, closing connection"
                         );
                         break;
                     }
-                    if engine.idle_ms() as u64 >= ka
+                    if silent_ms >= ka
                         && last_probe.elapsed() >= std::time::Duration::from_millis(ka)
                     {
                         last_probe = tokio::time::Instant::now();
@@ -222,6 +227,17 @@ pub(crate) async fn run_engine_actor<T: Transport>(
                 match packet {
                     Some(data) => {
                         let _ = engine.input(data);
+                        // Absorb packets that are already queued before
+                        // flushing once, so their ACKs share datagrams
+                        // instead of costing one sendto per received packet.
+                        for _ in 0..INPUT_BATCH {
+                            match input_rx.try_recv() {
+                                Ok(more) => {
+                                    let _ = engine.input(more);
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         // Flush after input: incoming ACKs reopen the send window,
                         // so push any backpressured queue data out now instead of
                         // waiting for the next tick (otherwise a backpressured
@@ -314,16 +330,16 @@ async fn flush_output<T: Transport>(
     peer: &T::Addr,
     simulate_loss: Option<f32>,
 ) {
-    for buf in engine.drain_output() {
-        if let Some(p) = simulate_loss {
-            if random_unit_f32() < p {
-                trace!("simulate_packet_loss: dropping outbound datagram");
-                continue;
-            }
-        }
-        if let Err(e) = transport.send_to(&buf, peer).await {
-            trace!(error = %e, "Transport send_to failed");
-        }
+    let mut out = engine.drain_output();
+    if let Some(p) = simulate_loss {
+        out.retain(|_| random_unit_f32() >= p);
+    }
+    if out.is_empty() {
+        return;
+    }
+    // One call for the whole burst so batching transports can cut syscalls.
+    if let Err(e) = transport.send_many(&out, peer).await {
+        trace!(error = %e, "Transport send_many failed");
     }
 }
 

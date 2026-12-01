@@ -33,6 +33,17 @@ kcp-tokio = "0.7"
 tokio = { version = "1.0", features = ["full"] }
 ```
 
+### Optional features
+
+| Feature | Default | What it does |
+|---------|---------|--------------|
+| `tokio` | on | Tokio runtime integration (`KcpStream`, `KcpListener`, `UdpTransport`) |
+| `batch-io` | off | Batched UDP I/O via [quinn-udp](https://docs.rs/quinn-udp): GSO on send, `recvmmsg` + GRO on receive (Linux). Roughly 7x bulk throughput on Linux loopback. Requires Rust 1.88+ |
+
+```toml
+kcp-tokio = { version = "0.7", features = ["batch-io"] }
+```
+
 ## Quick Start
 
 ### Client
@@ -214,7 +225,8 @@ KCP provides significant latency improvements over TCP:
 - **Zero-copy packet handling** with `bytes` crate
 - Grouped state structs for better cache locality
 - Configurable update intervals (3-40ms)
-- Batch ACK processing
+- Batch ACK processing: queued input packets are absorbed before one flush, so ACKs share datagrams
+- Optional batched UDP I/O (`batch-io`): GSO / `recvmmsg` + GRO through `Transport::send_many` / `recv_batch`
 
 ## Use Cases
 
@@ -258,8 +270,27 @@ cargo bench
 | `engine_small_messages` | 1000 x 64B messages |
 | `engine_large_message` | Single 16KB/64KB message fragmentation + reassembly |
 
+The criterion benches exercise the bare engine only. `bulk_bench` measures end
+to end through the async layer and real UDP sockets, which is where the time
+actually goes (system calls, not protocol logic):
+
+```bash
+cargo run --release --example bulk_bench
+cargo run --release --example bulk_bench --features batch-io
+```
+
+Median of 15 runs, loopback, fast mode with 1024-segment windows:
+
+| Platform | Configuration | Bulk (AsyncWrite) | 64B send/recv |
+|----------|---------------|-------------------|---------------|
+| Linux aarch64 (Docker) | default | ~190 MB/s | ~1.25M msg/s |
+| Linux aarch64 (Docker) | `batch-io` | ~1330 MB/s | ~1.30M msg/s |
+| macOS (Apple Silicon) | default | ~265 MB/s | ~1.00M msg/s |
+| macOS (Apple Silicon) | `batch-io` | ~365 MB/s | ~1.17M msg/s |
+
 ## Version History
 
+- **v0.7.2**: survives ICMP receive errors (Windows), no overflow panics at sequence/clock wrap, keep-alive detects a vanished peer while writing, input batching, and opt-in `batch-io` (GSO / `recvmmsg` + GRO, ~7x bulk throughput on Linux)
 - **v0.7.1**: `KcpListener` routes sessions by `(addr, conv)`, so reconnecting from the same source port works immediately (#7)
 - **v0.7.0**: Close-semantics and liveness fixes (graceful shutdown drain, dead-peer detection, fragment-deadlock fail-fast, IPv6 clients, config validation on main APIs); send-path performance (datagram batching, poll_write fast path, O(n) stream-mode merge); removed decorative buffer_pool/metrics modules
 - **v0.4.0**: Extract kcp-core as standalone protocol crate, restructure source layout (src/ → kcp/, flatten async_kcp/)

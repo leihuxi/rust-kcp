@@ -85,6 +85,10 @@ pub struct KcpEngine {
     stats: KcpStats,
     last_update: Timestamp,
     last_activity: Timestamp,
+    /// Last time a segment for this conversation arrived. Unlike
+    /// `last_activity`, local sends don't touch it, so it measures how long
+    /// the peer has been silent.
+    last_recv: Timestamp,
     dead_link: u32,
 }
 
@@ -144,6 +148,7 @@ impl KcpEngine {
             stats: KcpStats::default(),
             last_update: current_timestamp(),
             last_activity: current_timestamp(),
+            last_recv: current_timestamp(),
             dead_link: config.max_retries,
 
             config,
@@ -374,6 +379,9 @@ impl KcpEngine {
                 continue;
             }
 
+            // Only a segment for our conversation proves the peer is alive.
+            self.last_recv = current;
+
             // Update remote window
             self.wnd.rmt = segment.header.wnd as u32;
 
@@ -407,7 +415,7 @@ impl KcpEngine {
 
                 constants::IKCP_CMD_PUSH => {
                     // Process data segment
-                    if seq_before(segment.header.sn, self.rcv_nxt + self.wnd.rcv) {
+                    if seq_before(segment.header.sn, self.rcv_nxt.wrapping_add(self.wnd.rcv)) {
                         // Add ACK
                         self.ack_push(segment.header.sn, segment.header.ts);
 
@@ -521,12 +529,12 @@ impl KcpEngine {
     pub fn update(&mut self) -> KcpCoreResult<()> {
         let current = current_timestamp();
 
-        if current < self.last_update {
+        // Wrapping difference: survives the u32 millisecond clock wrapping.
+        // A negative diff (last_update ahead of now) resets the baseline.
+        let diff = time_diff(current, self.last_update);
+        if diff < 0 {
             self.last_update = current;
-        }
-
-        let diff = current - self.last_update;
-        if diff >= self.config.nodelay.interval {
+        } else if diff as u32 >= self.config.nodelay.interval {
             self.last_update = current;
             self.flush()?;
         }
@@ -568,8 +576,16 @@ impl KcpEngine {
 
     /// Milliseconds since last send or receive activity
     pub fn idle_ms(&self) -> u32 {
-        let now = current_timestamp();
-        now.saturating_sub(self.last_activity)
+        current_timestamp().wrapping_sub(self.last_activity)
+    }
+
+    /// Milliseconds since a segment for this conversation last arrived.
+    ///
+    /// Use this, not [`idle_ms`](Self::idle_ms), for dead-peer detection:
+    /// local writes reset `idle_ms`, so a peer that vanished while the
+    /// application keeps writing would never look idle.
+    pub fn recv_idle_ms(&self) -> u32 {
+        current_timestamp().wrapping_sub(self.last_recv)
     }
 
     /// Trigger a window probe to keep the connection alive
@@ -654,7 +670,7 @@ impl KcpEngine {
     fn parse_data(&mut self, newseg: KcpSegment) {
         let sn = newseg.header.sn;
 
-        if !seq_before(sn, self.rcv_nxt + self.wnd.rcv) || seq_before(sn, self.rcv_nxt) {
+        if !seq_before(sn, self.rcv_nxt.wrapping_add(self.wnd.rcv)) || seq_before(sn, self.rcv_nxt) {
             return;
         }
 
@@ -672,7 +688,7 @@ impl KcpEngine {
                 break;
             }
             self.rcv_queue.push_back(segment);
-            self.rcv_nxt += 1;
+            self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
         }
     }
 
@@ -746,7 +762,7 @@ impl KcpEngine {
         if self.wnd.rmt == 0 {
             if self.probe.wait == 0 {
                 self.probe.wait = constants::IKCP_PROBE_INIT;
-                self.probe.ts = current + self.probe.wait;
+                self.probe.ts = current.wrapping_add(self.probe.wait);
             } else if time_diff(current, self.probe.ts) >= 0 {
                 if self.probe.wait < constants::IKCP_PROBE_INIT {
                     self.probe.wait = constants::IKCP_PROBE_INIT;
@@ -755,7 +771,7 @@ impl KcpEngine {
                 if self.probe.wait > constants::IKCP_PROBE_LIMIT {
                     self.probe.wait = constants::IKCP_PROBE_LIMIT;
                 }
-                self.probe.ts = current + self.probe.wait;
+                self.probe.ts = current.wrapping_add(self.probe.wait);
                 self.probe.flags |= constants::IKCP_ASK_SEND;
             }
         } else {
@@ -786,7 +802,7 @@ impl KcpEngine {
             std::cmp::min(self.wnd.cwnd, cwnd)
         };
 
-        while time_diff(self.snd_nxt, self.snd_una + cwnd) < 0 {
+        while time_diff(self.snd_nxt, self.snd_una.wrapping_add(cwnd)) < 0 {
             if let Some(mut segment) = self.snd_queue.pop_front() {
                 segment.header.conv = self.conv;
                 segment.header.cmd = constants::IKCP_CMD_PUSH;
@@ -800,7 +816,7 @@ impl KcpEngine {
                 segment.xmit = 0;
 
                 self.snd_buf.push_back(segment);
-                self.snd_nxt += 1;
+                self.snd_nxt = self.snd_nxt.wrapping_add(1);
             } else {
                 break;
             }
@@ -860,7 +876,7 @@ impl KcpEngine {
                 needsend = true;
                 segment.xmit = 1;
                 segment.rto = self.rtt.rto;
-                segment.resendts = current + segment.rto + rtomin;
+                segment.resendts = current.wrapping_add(segment.rto).wrapping_add(rtomin);
             } else if time_diff(current, segment.resendts) >= 0 {
                 needsend = true;
                 segment.xmit += 1;
@@ -872,12 +888,14 @@ impl KcpEngine {
                     } else {
                         segment.rto
                     };
-                    segment.rto += step / 2;
+                    segment.rto = segment.rto.saturating_add(step / 2);
                 } else {
-                    segment.rto += std::cmp::max(segment.rto, self.config.nodelay.interval);
+                    segment.rto = segment
+                        .rto
+                        .saturating_add(std::cmp::max(segment.rto, self.config.nodelay.interval));
                 }
 
-                segment.resendts = current + segment.rto;
+                segment.resendts = current.wrapping_add(segment.rto);
                 lost = true;
             } else if segment.fastack >= resend
                 && (segment.xmit <= constants::IKCP_FASTACK_LIMIT
@@ -886,7 +904,7 @@ impl KcpEngine {
                 needsend = true;
                 segment.xmit += 1;
                 segment.fastack = 0;
-                segment.resendts = current + segment.rto;
+                segment.resendts = current.wrapping_add(segment.rto);
                 self.stats.fast_retransmissions += 1;
                 change = true;
             }
@@ -905,7 +923,7 @@ impl KcpEngine {
     /// Update congestion window after segment transmission.
     fn update_congestion_on_loss(&mut self, lost: bool, change: bool, resend: u32) {
         if change {
-            let inflight = self.snd_nxt - self.snd_una;
+            let inflight = self.snd_nxt.wrapping_sub(self.snd_una);
             self.wnd.ssthresh = inflight / 2;
             if self.wnd.ssthresh < constants::IKCP_THRESH_MIN {
                 self.wnd.ssthresh = constants::IKCP_THRESH_MIN;
@@ -1011,5 +1029,71 @@ impl KcpEngine {
         segment.header.wnd = self.wnd_unused() as u16;
         segment.header.una = self.rcv_nxt;
         segment
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl KcpEngine {
+        /// Start both directions at `sn` so tests can cross the u32 wrap.
+        fn set_initial_sn(&mut self, sn: SeqNum) {
+            self.snd_una = sn;
+            self.snd_nxt = sn;
+            self.rcv_nxt = sn;
+        }
+    }
+
+    fn pump(a: &mut KcpEngine, b: &mut KcpEngine) {
+        for _ in 0..8 {
+            a.flush().unwrap();
+            for p in a.drain_output() {
+                b.input(p).unwrap();
+            }
+            b.flush().unwrap();
+            for p in b.drain_output() {
+                a.input(p).unwrap();
+            }
+        }
+    }
+
+    /// Sequence numbers crossing u32::MAX must not overflow (a debug-build
+    /// panic) and data must still arrive intact and in order.
+    #[test]
+    fn sequence_numbers_wrap_around_u32_max() {
+        let start = u32::MAX - 5;
+        let mut a = KcpEngine::new(1, KcpCoreConfig::default());
+        let mut b = KcpEngine::new(1, KcpCoreConfig::default());
+        a.set_initial_sn(start);
+        b.set_initial_sn(start);
+
+        // Small messages plus one multi-fragment message straddling the wrap.
+        let mut sent = Vec::new();
+        for i in 0..4u8 {
+            sent.push(Bytes::from(vec![i; 100]));
+        }
+        sent.push(Bytes::from((0..5000u32).map(|i| i as u8).collect::<Vec<_>>()));
+        for i in 4..40u8 {
+            sent.push(Bytes::from(vec![i; 100]));
+        }
+        for m in &sent {
+            a.send(m.clone()).unwrap();
+        }
+
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            pump(&mut a, &mut b);
+            while let Some(m) = b.recv().unwrap() {
+                got.push(m);
+            }
+            if got.len() == sent.len() {
+                break;
+            }
+        }
+
+        assert_eq!(got, sent);
+        assert!(a.snd_nxt < start, "snd_nxt should have wrapped");
+        assert!(!a.has_unsent_data(), "everything should be acknowledged");
     }
 }
