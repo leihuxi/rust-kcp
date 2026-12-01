@@ -83,6 +83,10 @@ impl EngineHandle {
     }
 }
 
+/// Max extra packets absorbed per input wakeup before flushing. Bounds how
+/// long ACKs and timers can be delayed under a sustained flood.
+const INPUT_BATCH: usize = 64;
+
 /// Run the engine actor loop.
 ///
 /// - `input_rx`: raw UDP packets from recv_task (client) or listener (server).
@@ -223,6 +227,17 @@ pub(crate) async fn run_engine_actor<T: Transport>(
                 match packet {
                     Some(data) => {
                         let _ = engine.input(data);
+                        // Absorb packets that are already queued before
+                        // flushing once, so their ACKs share datagrams
+                        // instead of costing one sendto per received packet.
+                        for _ in 0..INPUT_BATCH {
+                            match input_rx.try_recv() {
+                                Ok(more) => {
+                                    let _ = engine.input(more);
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         // Flush after input: incoming ACKs reopen the send window,
                         // so push any backpressured queue data out now instead of
                         // waiting for the next tick (otherwise a backpressured

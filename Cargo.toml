@@ -69,6 +69,10 @@ path = "examples/perf_test_server.rs"
 name = "perf_test_client"
 path = "examples/perf_test_client.rs"
 
+[[example]]
+name = "bulk_bench"
+path = "examples/bulk_bench.rs"
+
 
 
 [[bench]]
